@@ -96,8 +96,9 @@ const supportedDevices = [];
 let defaultDevices;
 let ONNX;
 const ORT_SYMBOL = Symbol.for('onnxruntime');
+const IS_ORT_INJECTED = ORT_SYMBOL in globalThis;
 
-if (ORT_SYMBOL in globalThis) {
+if (IS_ORT_INJECTED) {
     // If the JS runtime exposes their own ONNX runtime, use it
     ONNX = globalThis[ORT_SYMBOL];
 } else if (apis.IS_NODE_ENV) {
@@ -196,6 +197,47 @@ let webInitChain = Promise.resolve();
 let wasmLoadPromise = null;
 
 /**
+ * The `wasmPaths` object Transformers.js set by default on import, with a copy of its URLs and the CDN prefix
+ * they share. `null` if Transformers.js set no default (e.g., `wasmPaths` were set before import).
+ * @type {{ paths: object, mjs: string, wasm: string, prefix: string }|null}
+ */
+let defaultWasmPaths = null;
+
+/**
+ * Switch the default `wasmPaths` to onnxruntime-web's JSPI build when `env.useWasmJSPI` is set.
+ * This runs once, before the first session is created, so `env.useWasmJSPI` can be set after import.
+ *
+ * The default (Asyncify) paths are kept unless all of these hold:
+ * - `env.useWasmJSPI` is `true`;
+ * - ONNX Runtime is the bundled onnxruntime-web, not one injected through `Symbol.for('onnxruntime')`
+ *   (other versions may not publish the JSPI files: ORT Web 1.23.2 does not);
+ * - `wasmPaths` still hold the defaults: paths set by the user (e.g., self-hosted Asyncify files for offline use)
+ *   are never replaced;
+ * - the runtime has both `WebAssembly.Suspending` and `WebAssembly.promising`, which the JSPI factory uses.
+ */
+function selectWasmBuild() {
+    if (!env.useWasmJSPI || IS_ORT_INJECTED || !defaultWasmPaths) return;
+
+    const paths = /** @type {any} */ (ONNX_ENV.wasm.wasmPaths);
+    if (
+        paths !== defaultWasmPaths.paths ||
+        paths.mjs !== defaultWasmPaths.mjs ||
+        paths.wasm !== defaultWasmPaths.wasm
+    ) {
+        return;
+    }
+
+    const wasm = /** @type {any} */ (globalThis.WebAssembly);
+    if (typeof wasm?.Suspending !== 'function' || typeof wasm?.promising !== 'function') return;
+
+    // The factory (.mjs) and the binary (.wasm) must come from the same build, so they are switched together.
+    ONNX_ENV.wasm.wasmPaths = {
+        mjs: `${defaultWasmPaths.prefix}ort-wasm-simd-threaded.jspi.mjs`,
+        wasm: `${defaultWasmPaths.prefix}ort-wasm-simd-threaded.jspi.wasm`,
+    };
+}
+
+/**
  * Ensures the WASM binary is loaded and cached before creating an inference session.
  * Only runs once, even if called multiple times.
  *
@@ -206,6 +248,8 @@ async function ensureWasmLoaded() {
     if (wasmLoadPromise) {
         return wasmLoadPromise;
     }
+
+    selectWasmBuild();
 
     // Check if we should load the WASM binary
     const shouldUseWasmCache =
@@ -296,9 +340,33 @@ export async function createInferenceSession(buffer_or_path, session_options, se
             logSeverityLevel,
             ...session_options,
         });
-    const session = await (apis.IS_WEB_ENV ? (webInitChain = webInitChain.then(load)) : load());
+    const session = await (apis.IS_WEB_ENV ? serializeOn(webInitChain, load, (next) => (webInitChain = next)) : load());
     session.config = session_config;
     return session;
+}
+
+/**
+ * Run `fn` after every earlier call queued on `chain` has settled, and hand the caller
+ * `fn`'s own result.
+ *
+ * The chain exists to serialize WASM/WebGPU work, so it must always advance. Chaining
+ * `chain.then(fn)` and storing that back would make the chain itself reject the moment
+ * one call failed; `.then(fn)` on a rejected promise skips `fn` entirely and forwards
+ * the old error, so a single failed session creation broke every later one in the
+ * process. The stored chain is therefore `result.then(noop, noop)`: a `Promise<void>` that
+ * settles when this call settles but never rejects, so the next call always runs. The
+ * caller still receives `result` itself, with its own value or rejection.
+ * @template T
+ * @param {Promise<any>} chain The current serialization chain.
+ * @param {() => Promise<T>} fn The work to run once the chain has settled.
+ * @param {(next: Promise<void>) => void} setChain Stores the advanced chain.
+ * @returns {Promise<T>} The result of `fn` for this call.
+ */
+function serializeOn(chain, fn, setChain) {
+    const result = chain.then(fn);
+    const noop = () => {};
+    setChain(result.then(noop, noop));
+    return result;
 }
 
 /**
@@ -316,7 +384,7 @@ let webInferenceChain = Promise.resolve();
  */
 export async function runInferenceSession(session, ortFeed) {
     const run = () => session.run(ortFeed);
-    return apis.IS_WEB_ENV ? (webInferenceChain = webInferenceChain.then(run)) : run();
+    return apis.IS_WEB_ENV ? serializeOn(webInferenceChain, run, (next) => (webInferenceChain = next)) : run();
 }
 
 /**
@@ -359,10 +427,12 @@ if (ONNX_ENV) {
                 wasmPathSuffix = '';
             }
 
-            ONNX_ENV.wasm.wasmPaths = {
+            const wasmPaths = {
                 mjs: `${wasmPathPrefix}ort-wasm-simd-threaded${wasmPathSuffix}.mjs`,
                 wasm: `${wasmPathPrefix}ort-wasm-simd-threaded${wasmPathSuffix}.wasm`,
             };
+            ONNX_ENV.wasm.wasmPaths = wasmPaths;
+            defaultWasmPaths = { paths: wasmPaths, mjs: wasmPaths.mjs, wasm: wasmPaths.wasm, prefix: wasmPathPrefix };
         }
 
         // Users may wish to proxy the WASM backend to prevent the UI from freezing,
