@@ -41,7 +41,7 @@ export class Qwen2VLForConditionalGeneration extends Qwen2VLPreTrainedModel {
             /** @type {bigint[]} */
             const mrope_position_deltas = Array.from(
                 { length: dims[0] },
-                (_, i) => max(data.subarray(dims[1] * i, dims[1] * (i + 1)))[0] + 1n + BigInt(dims[1]),
+                (_, i) => max(data.subarray(dims[1] * i, dims[1] * (i + 1)))[0] + 1n - BigInt(dims[1]),
             );
 
             return [

@@ -61,7 +61,7 @@ export default () => {
         });
 
         const new_tokens = generate_ids.slice(null, [inputs.input_ids.dims.at(-1), null]);
-        expect(new_tokens.tolist()).toEqual([[122378n, 3582n, 161477n, 16864n, 43897n, 81038n, 110419n, 72561n, 30943n, 17612n]]);
+        expect(new_tokens.tolist()).toEqual([[122378n, 3582n, 191765n, 184900n, 126547n, 72561n, 42265n, 194621n, 184900n, 132161n]]);
       },
       MAX_TEST_EXECUTION_TIME,
     );
@@ -167,6 +167,7 @@ export default () => {
     beforeAll(async () => {
       model = await Qwen3_5ForCausalLM.from_pretrained(model_id, DEFAULT_MODEL_OPTIONS);
       tokenizer = await AutoTokenizer.from_pretrained(model_id);
+      tokenizer.padding_side = "left";
     }, MAX_MODEL_LOAD_TIME);
 
     it(
@@ -178,7 +179,46 @@ export default () => {
           max_length: 10,
           do_sample: false,
         });
-        expect(outputs.tolist()).toEqual([[14556n, 156450n, 73097n, 47596n, 67970n, 15437n, 244844n, 43757n, 26602n, 3582n]]);
+        expect(outputs.tolist()).toEqual([[14556n, 156450n, 73097n, 185118n, 163181n, 184900n, 194621n, 84592n, 162558n, 183046n]]);
+      },
+      MAX_TEST_EXECUTION_TIME,
+    );
+
+    it(
+      "position_ids of cached steps",
+      async () => {
+        // Record the position_ids of every one-token (cached) decoder step.
+        const session = model.sessions["decoder_model_merged"];
+        const original_run = session.run;
+        const steps = [];
+        session.run = function (feeds, ...args) {
+          const { position_ids } = feeds;
+          if (position_ids.dims.at(-1) === 1) {
+            steps.push(Array.from(position_ids.data, Number));
+          }
+          return original_run.call(this, feeds, ...args);
+        };
+
+        try {
+          // Unpadded: the first generated token is at position `prompt_length`.
+          const inputs = tokenizer("hello world, how are you?");
+          const prompt_length = inputs.input_ids.dims[1];
+          expect(prompt_length).toBeGreaterThan(1);
+          await model.generate({ ...inputs, max_new_tokens: 4, do_sample: false });
+          expect(steps).toEqual([0, 1, 2].map((step) => Array(3).fill(prompt_length + step)));
+
+          // Left-padded batch: each row continues from its own last real position.
+          steps.length = 0;
+          const batch = tokenizer(["hello world", "hello world, how are you?"], { padding: true });
+          const lengths = batch.attention_mask.tolist().map((row) => row.reduce((a, b) => a + Number(b), 0));
+          expect(lengths[0]).toBeLessThan(lengths[1]);
+          await model.generate({ ...batch, max_new_tokens: 4, do_sample: false });
+          const expected = [0, 1, 2].map((step) => lengths.map((length) => length + step));
+          // position_ids has shape [3, batch_size, 1]
+          expect(steps).toEqual(expected.map((positions) => [...positions, ...positions, ...positions]));
+        } finally {
+          session.run = original_run;
+        }
       },
       MAX_TEST_EXECUTION_TIME,
     );
